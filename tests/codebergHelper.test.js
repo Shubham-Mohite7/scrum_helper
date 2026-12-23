@@ -443,6 +443,246 @@ describe('CodebergHelper', () => {
 			expect(report.githubPrsReviewData.items).toEqual([]);
 			expect(report.githubUserData).toEqual({});
 		});
+
+		it('should exclude items authored by another user when report user and item author are present', () => {
+			const rawData = {
+				user: { login: 'Alice', username: 'Alice' },
+				issues: [
+					{
+						id: 1,
+						number: 11,
+						title: 'Authored by Alice (uppercase login)',
+						state: 'open',
+						user: { login: 'ALICE' },
+						html_url: 'https://codeberg.org/org/repo/issues/11',
+					},
+					{
+						id: 2,
+						number: 12,
+						title: 'Authored by Bob, assigned to Alice',
+						state: 'open',
+						user: { login: 'bob' },
+						assignee: { login: 'Alice' },
+						html_url: 'https://codeberg.org/org/repo/issues/12',
+					},
+				],
+				mergeRequests: [
+					{
+						id: 3,
+						number: 13,
+						title: 'PR authored by Bob',
+						state: 'open',
+						user: { username: 'bob' },
+						html_url: 'https://codeberg.org/org/repo/pulls/13',
+						pull_request: { merged: false },
+					},
+					{
+						id: 4,
+						number: 14,
+						title: 'PR authored by Alice (username field)',
+						state: 'open',
+						user: { username: 'alice' },
+						html_url: 'https://codeberg.org/org/repo/pulls/14',
+						pull_request: { merged: false },
+					},
+				],
+			};
+
+			const report = helper.mapCodebergReportData(rawData);
+
+			expect(report.githubIssuesData.items.map((item) => item.number)).toEqual([11]);
+			expect(report.githubPrsReviewData.items.map((item) => item.number)).toEqual([14]);
+		});
+	});
+
+	describe('fetchCodebergData authorship filtering', () => {
+		beforeEach(() => {
+			vi.spyOn(browser.storage.local, 'get').mockResolvedValue({});
+			vi.spyOn(browser.storage.local, 'set').mockResolvedValue();
+		});
+
+		afterEach(() => {
+			vi.unstubAllGlobals();
+		});
+
+		it('authenticated path queries only created=true and filters out items authored by other users', async () => {
+			const searchItems = [
+				{
+					id: 1,
+					number: 101,
+					title: 'Authored issue with different case login',
+					state: 'open',
+					user: { login: 'ALICE' },
+					updated_at: '2026-09-10T12:00:00Z',
+					html_url: 'https://codeberg.org/org/repo/issues/101',
+				},
+				{
+					id: 2,
+					number: 102,
+					title: 'Authored PR with username field',
+					state: 'open',
+					user: { username: 'aLiCe' },
+					updated_at: '2026-09-11T12:00:00Z',
+					html_url: 'https://codeberg.org/org/repo/pulls/102',
+					pull_request: { merged: false },
+				},
+				{
+					id: 3,
+					number: 103,
+					title: 'Other author issue assigned to Alice',
+					state: 'open',
+					user: { login: 'bob', username: 'bob' },
+					assignee: { login: 'Alice' },
+					assignees: [{ username: 'alice' }],
+					updated_at: '2026-09-12T12:00:00Z',
+					html_url: 'https://codeberg.org/org/repo/issues/103',
+				},
+				{
+					id: 4,
+					number: 104,
+					title: 'Other author PR mentioning Alice',
+					state: 'open',
+					user: { login: 'charlie' },
+					updated_at: '2026-09-13T12:00:00Z',
+					html_url: 'https://codeberg.org/org/repo/pulls/104',
+					pull_request: { merged: false },
+				},
+			];
+
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async (url) => {
+					if (url.endsWith('/users/Alice')) {
+						return { ok: true, json: async () => ({ login: 'Alice', username: 'Alice' }) };
+					}
+					if (url.includes('/repos/issues/search')) {
+						return { ok: true, json: async () => searchItems };
+					}
+					return { ok: true, json: async () => [] };
+				}),
+			);
+
+			const report = await helper.fetchCodebergData('Alice', '2026-09-01', '2026-09-20', 'secret-token');
+
+			const calledUrls = fetch.mock.calls.map(([url]) => url);
+			expect(calledUrls.some((u) => u.includes('created=true'))).toBe(true);
+			expect(calledUrls.some((u) => u.includes('assigned=true'))).toBe(false);
+			expect(calledUrls.some((u) => u.includes('mentioned=true'))).toBe(false);
+			expect(calledUrls.some((u) => u.includes('review_requested=true'))).toBe(false);
+			expect(calledUrls.some((u) => u.includes('reviewed=true'))).toBe(false);
+
+			expect(report.issues.map((item) => item.id)).toEqual([1, 2]);
+			expect(report.mergeRequests).toEqual([]);
+		});
+
+		it('authenticated path on custom instance does not pull review_requested/reviewed PRs by other authors', async () => {
+			const customHelper = new CodebergHelper('https://git.example.org/api/v1');
+
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async (url) => {
+					if (url.endsWith('/users/Alice')) {
+						return { ok: true, json: async () => ({ login: 'alice' }) };
+					}
+					if (url.includes('/repos/issues/search?state=all&created=true')) {
+						return {
+							ok: true,
+							json: async () => [
+								{
+									id: 10,
+									number: 10,
+									title: 'Created PR by Alice',
+									user: { login: 'alice' },
+									updated_at: '2026-09-10T12:00:00Z',
+									pull_request: { merged: false },
+								},
+							],
+						};
+					}
+					return { ok: true, json: async () => [] };
+				}),
+			);
+
+			const report = await customHelper.fetchCodebergData('Alice', '2026-09-01', '2026-09-20', 'secret-token');
+
+			const calledUrls = fetch.mock.calls.map(([url]) => url);
+			expect(calledUrls.some((u) => u.includes('review_requested=true'))).toBe(false);
+			expect(calledUrls.some((u) => u.includes('reviewed=true'))).toBe(false);
+			expect(report.issues.map((item) => item.id)).toEqual([10]);
+			expect(report.mergeRequests).toEqual([]);
+		});
+
+		it('unauthenticated path excludes assigned issues and PRs authored by other users while matching author case-insensitively', async () => {
+			const repoIssues = [
+				{
+					id: 21,
+					number: 201,
+					title: 'Authored issue (uppercase login)',
+					state: 'open',
+					user: { login: 'ALICE' },
+					updated_at: '2026-09-10T12:00:00Z',
+					html_url: 'https://codeberg.org/Alice/repo/issues/201',
+				},
+				{
+					id: 22,
+					number: 202,
+					title: 'Authored PR (mixed-case username)',
+					state: 'open',
+					user: { username: 'aLiCe' },
+					updated_at: '2026-09-11T12:00:00Z',
+					html_url: 'https://codeberg.org/Alice/repo/pulls/202',
+					pull_request: { merged: false },
+				},
+				{
+					id: 23,
+					number: 203,
+					title: 'Other author issue assigned to Alice',
+					state: 'open',
+					user: { login: 'bob' },
+					assignee: { login: 'Alice' },
+					assignees: [{ username: 'alice' }],
+					updated_at: '2026-09-12T12:00:00Z',
+					html_url: 'https://codeberg.org/Alice/repo/issues/203',
+				},
+				{
+					id: 24,
+					number: 204,
+					title: 'Other author PR assigned to Alice',
+					state: 'open',
+					user: { username: 'charlie' },
+					assignee: { username: 'ALICE' },
+					updated_at: '2026-09-13T12:00:00Z',
+					html_url: 'https://codeberg.org/Alice/repo/pulls/204',
+					pull_request: { merged: false },
+				},
+			];
+
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async (url) => {
+					const parsed = new URL(url);
+					if (parsed.pathname === '/api/v1/users/Alice') {
+						return { ok: true, json: async () => ({ login: 'Alice' }) };
+					}
+					if (parsed.pathname === '/api/v1/users/Alice/repos') {
+						return { ok: true, json: async () => [{ owner: { login: 'Alice' }, name: 'repo' }] };
+					}
+					if (parsed.pathname === '/api/v1/repos/Alice/repo/issues') {
+						return { ok: true, json: async () => repoIssues };
+					}
+					return { ok: true, json: async () => [] };
+				}),
+			);
+
+			const report = await helper.fetchCodebergData('Alice', '2026-09-01', '2026-09-20');
+
+			expect(report.issues.map((item) => item.id)).toEqual([21, 22]);
+			expect(report.mergeRequests.map((item) => item.id)).toEqual([22]);
+
+			const mapped = helper.mapCodebergReportData(report);
+			expect(mapped.githubIssuesData.items.map((item) => item.number)).toEqual([201, 202]);
+			expect(mapped.githubPrsReviewData.items.map((item) => item.number)).toEqual([202]);
+		});
 	});
 
 	describe('storage persistence (saveToStorage and loadFromStorage)', () => {
@@ -994,6 +1234,127 @@ describe('CodebergHelper', () => {
 
 			const itemSpan = document.querySelector('.issue-checkbox-label span');
 			expect(itemSpan.textContent).toContain('UserB Issue');
+		});
+	});
+
+	describe('Codeberg Scrum report generation authorship guard', () => {
+		afterEach(() => {
+			vi.unstubAllGlobals();
+		});
+
+		it('does not label assigned/mentioned items by other authors as Opened Issue or Made PR in generated report', async () => {
+			const originalCodebergHelper = window.CodebergHelper;
+			const originalSanitizeHtml = window.sanitizeHtml;
+			window.CodebergHelper = CodebergHelper;
+			window.sanitizeHtml = (html) => html;
+			await import('../src/scripts/scrumHelper.js');
+
+			document.body.innerHTML = '<div id="scrumReport"></div>';
+
+			const storageData = {
+				platform: 'codeberg',
+				selectedPlatforms: ['codeberg'],
+				codebergUsername: 'Alice',
+				codebergToken: 'secret-token',
+				startingDate: '2026-09-01',
+				endingDate: '2026-09-20',
+				selectedTimeframe: 'custom',
+				yesterdayContribution: false,
+				weeklyContribution: false,
+				onlyIssues: true,
+				onlyPRs: true,
+				onlyMergedPRs: true,
+				includeUpdatedIssues: true,
+				includeUpdatedPRs: true,
+				includeNextPlans: false,
+			};
+
+			browser.storage.local.get.mockImplementation((_keys, callback) => {
+				if (typeof callback === 'function') callback(storageData);
+				return Promise.resolve(storageData);
+			});
+			browser.storage.local.set.mockImplementation((_values, callback) => {
+				if (typeof callback === 'function') callback();
+				return Promise.resolve();
+			});
+
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async (url) => {
+					if (url.endsWith('/users/Alice')) {
+						return { ok: true, json: async () => ({ login: 'Alice', username: 'Alice' }) };
+					}
+					if (url.includes('/repos/issues/search')) {
+						return {
+							ok: true,
+							json: async () => [
+								{
+									id: 1,
+									number: 11,
+									title: 'Alice authored issue',
+									state: 'open',
+									user: { login: 'ALICE' },
+									created_at: '2026-09-10T10:00:00Z',
+									updated_at: '2026-09-10T12:00:00Z',
+									html_url: 'https://codeberg.org/org/repo/issues/11',
+								},
+								{
+									id: 2,
+									number: 12,
+									title: 'Bob authored issue assigned to Alice',
+									state: 'open',
+									user: { login: 'bob' },
+									assignee: { login: 'Alice' },
+									created_at: '2026-09-10T10:00:00Z',
+									updated_at: '2026-09-10T12:00:00Z',
+									html_url: 'https://codeberg.org/org/repo/issues/12',
+								},
+								{
+									id: 3,
+									number: 13,
+									title: 'Alice authored PR',
+									state: 'open',
+									user: { username: 'alice' },
+									created_at: '2026-09-11T10:00:00Z',
+									updated_at: '2026-09-11T12:00:00Z',
+									html_url: 'https://codeberg.org/org/repo/pulls/13',
+									pull_request: { merged: false },
+								},
+								{
+									id: 4,
+									number: 14,
+									title: 'Charlie authored PR mentioning Alice',
+									state: 'open',
+									user: { login: 'charlie' },
+									created_at: '2026-09-11T10:00:00Z',
+									updated_at: '2026-09-11T12:00:00Z',
+									html_url: 'https://codeberg.org/org/repo/pulls/14',
+									pull_request: { merged: false },
+								},
+							],
+						};
+					}
+					return { ok: true, json: async () => [] };
+				}),
+			);
+
+			try {
+				window.generateScrumReport();
+				await vi.waitFor(() => {
+					const html = document.getElementById('scrumReport').innerHTML;
+					expect(html).toContain('Alice authored issue');
+				});
+
+				const reportHtml = document.getElementById('scrumReport').innerHTML;
+				expect(reportHtml).toContain('Opened Issue(#11)');
+				expect(reportHtml).toContain('Made PR');
+				expect(reportHtml).toContain('Alice authored PR');
+				expect(reportHtml).not.toContain('Bob authored issue assigned to Alice');
+				expect(reportHtml).not.toContain('Charlie authored PR mentioning Alice');
+			} finally {
+				window.CodebergHelper = originalCodebergHelper;
+				window.sanitizeHtml = originalSanitizeHtml;
+			}
 		});
 	});
 });

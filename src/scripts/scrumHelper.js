@@ -2663,6 +2663,18 @@ function allIncluded(outputTarget = 'email') {
 			const item = items[i];
 			const itemPlatform = item._platform || item.platform || platform;
 			log('[SCRUM-DEBUG] Processing item:', item);
+			if (itemPlatform === 'codeberg') {
+				const codebergUser = getUsernameForPlatform('codeberg');
+				const authorLogin = typeof item.user?.login === 'string' ? item.user.login.trim().toLowerCase() : '';
+				const authorUsername = typeof item.user?.username === 'string' ? item.user.username.trim().toLowerCase() : '';
+				if (codebergUser && (authorLogin || authorUsername)) {
+					const targetUser = codebergUser.trim().toLowerCase();
+					if (authorLogin !== targetUser && authorUsername !== targetUser) {
+						log(`[SCRUM-DEBUG] Skipping Codeberg item #${item.number} authored by another user`);
+						continue;
+					}
+				}
+			}
 			// For GitLab, treat all items in the MRs array as MRs
 			const isMR = !!item.pull_request; // works for both GitHub and mapped GitLab data
 

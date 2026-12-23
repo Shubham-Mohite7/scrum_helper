@@ -210,6 +210,27 @@ function normalizeCodebergApiBaseUrl(apiBaseUrl) {
 	return (apiBaseUrl?.trim() || DEFAULT_CODEBERG_API_BASE_URL).replace(/\/+$/, '');
 }
 
+function getCodebergUserIdentifiers(userObj) {
+	if (!userObj || typeof userObj !== 'object') return [];
+	const identifiers = [];
+	if (typeof userObj.login === 'string' && userObj.login.trim()) {
+		identifiers.push(userObj.login.trim().toLowerCase());
+	}
+	if (typeof userObj.username === 'string' && userObj.username.trim()) {
+		const normalized = userObj.username.trim().toLowerCase();
+		if (!identifiers.includes(normalized)) {
+			identifiers.push(normalized);
+		}
+	}
+	return identifiers;
+}
+
+function isAuthoredByCodebergUser(item, username) {
+	const target = typeof username === 'string' ? username.trim().toLowerCase() : '';
+	if (!item?.user || !target) return false;
+	return getCodebergUserIdentifiers(item.user).includes(target);
+}
+
 function getTokenMarker(token) {
 	if (!token) return 'noauth';
 	let hash = 0;
@@ -477,20 +498,8 @@ class CodebergHelper {
 			const mergeRequests = [];
 
 			if (token) {
-				/* FETCH ISSUES/PRS VIA GLOBAL SEARCH */
-				const issueUrls = [
-					`${this.baseUrl}/repos/issues/search?state=all&created=true`,
-					`${this.baseUrl}/repos/issues/search?state=all&assigned=true`,
-					`${this.baseUrl}/repos/issues/search?state=all&mentioned=true`,
-				];
-				const mrUrls = [];
-				const isCodeberg = this.baseUrl.includes('codeberg.org');
-				if (!isCodeberg) {
-					mrUrls.push(
-						`${this.baseUrl}/repos/issues/search?state=all&review_requested=true`,
-						`${this.baseUrl}/repos/issues/search?state=all&reviewed=true`,
-					);
-				}
+				/* FETCH AUTHORED ISSUES/PRS VIA GLOBAL SEARCH */
+				const issueUrls = [`${this.baseUrl}/repos/issues/search?state=all&created=true`];
 
 				const fetchQuery = async (url) => {
 					try {
@@ -502,53 +511,29 @@ class CodebergHelper {
 					}
 				};
 
-				const [issueResultsArray, mrResultsArray] = await Promise.all([
-					Promise.all(issueUrls.map((url) => fetchQuery(url))),
-					Promise.all(mrUrls.map((url) => fetchQuery(url))),
-				]);
+				const issueResultsArray = await Promise.all(issueUrls.map((url) => fetchQuery(url)));
 
-				// De-duplicate issues
-				const allMatchedIssues = [];
+				// De-duplicate issues and keep only items authored by the configured user
 				const seenIssueIds = new Set();
 				for (const list of issueResultsArray) {
 					for (const item of list) {
-						if (!seenIssueIds.has(item.id)) {
+						if (item.id != null) {
+							if (seenIssueIds.has(item.id)) continue;
 							seenIssueIds.add(item.id);
-							allMatchedIssues.push(item);
 						}
-					}
-				}
 
-				// De-duplicate merge requests
-				const allMatchedMRs = [];
-				const seenMRIds = new Set();
-				for (const list of mrResultsArray) {
-					for (const item of list) {
-						if (!seenMRIds.has(item.id)) {
-							seenMRIds.add(item.id);
-							allMatchedMRs.push(item);
-						}
-					}
-				}
-
-				for (const item of allMatchedIssues) {
-					const updated = new Date(item.updated_at || item.created_at);
-					if (updated >= start && updated <= end) {
-						issues.push(item);
-					}
-				}
-
-				for (const item of allMatchedMRs) {
-					const updated = new Date(item.updated_at || item.created_at);
-					if (updated >= start && updated <= end) {
-						if (item.pull_request) {
-							mergeRequests.push(item);
+						const updated = new Date(item.updated_at || item.created_at);
+						if (updated >= start && updated <= end && isAuthoredByCodebergUser(item, username)) {
+							issues.push(item);
 						}
 					}
 				}
 			} else {
 				/* FALLBACK FOR UNAUTHENTICATED USERS: REPO-BASED FETCHING */
-				const repos = await this.fetchAllPaginated(`${this.baseUrl}/users/${username}/repos`, headers);
+				const repos = await this.fetchAllPaginated(
+					`${this.baseUrl}/users/${encodeURIComponent(username)}/repos`,
+					headers,
+				);
 
 				await Promise.all(
 					repos.map(async (repo) => {
@@ -558,17 +543,10 @@ class CodebergHelper {
 
 							for (const issue of repoIssues) {
 								const updated = new Date(issue.updated_at || issue.created_at);
-								if (updated >= start && updated <= end) {
-									const issueUser = issue.user?.username || issue.user?.login;
-									const isAssignee =
-										issue.assignees?.some((a) => (a.username || a.login)?.toLowerCase() === username.toLowerCase()) ||
-										(issue.assignee?.username || issue.assignee?.login)?.toLowerCase() === username.toLowerCase();
-
-									if (issueUser?.toLowerCase() === username.toLowerCase() || isAssignee) {
-										issues.push(issue);
-										if (issue.pull_request) {
-											mergeRequests.push(issue);
-										}
+								if (updated >= start && updated <= end && isAuthoredByCodebergUser(issue, username)) {
+									issues.push(issue);
+									if (issue.pull_request) {
+										mergeRequests.push(issue);
 									}
 								}
 							}
@@ -674,11 +652,21 @@ class CodebergHelper {
 	}
 
 	mapCodebergReportData(data) {
-		const mappedIssues = (data.issues || []).map((issue) => {
+		const reportUserIdentifiers = getCodebergUserIdentifiers(data?.user);
+		const isAuthoredForReport = (item) => {
+			if (reportUserIdentifiers.length === 0) return true;
+			const itemAuthorIdentifiers = getCodebergUserIdentifiers(item?.user);
+			if (itemAuthorIdentifiers.length === 0) return true;
+			return itemAuthorIdentifiers.some((id) => reportUserIdentifiers.includes(id));
+		};
+
+		const mappedIssues = (data.issues || []).filter(isAuthoredForReport).map((issue) => {
 			const isMR = !!issue.pull_request;
 			return this.mapCodebergReportItem(issue, isMR ? 'mr' : 'issue');
 		});
-		const mappedMRs = (data.mergeRequests || data.mrs || []).map((mr) => this.mapCodebergReportItem(mr, 'mr'));
+		const mappedMRs = (data.mergeRequests || data.mrs || [])
+			.filter(isAuthoredForReport)
+			.map((mr) => this.mapCodebergReportItem(mr, 'mr'));
 
 		return {
 			githubIssuesData: { items: mappedIssues },
